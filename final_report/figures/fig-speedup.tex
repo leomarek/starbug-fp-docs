@@ -1,0 +1,41 @@
+% Fig. 4 -- performance summary (two-column figure).
+% (a) Setup A, hand-scheduled integer kernels, size 128 (Results/STARBUG Results.xlsx).
+% (b) Setup B, CMSIS-DSP float32, hand vs compiler, layout pass on (llvm_results/paper/02-results.md, Table 1).
+% The two setups use different configurations and are never averaged together.
+\begin{tikzpicture}
+\pgfplotsset{
+  sumplot/.style={
+    ybar=1pt, bar width=9pt,
+    height=44mm,
+    ymin=0.9, ymax=2.1,
+    ytick={1.0,1.2,1.4,1.6,1.8,2.0},
+    yticklabel style={/pgf/number format/.cd, fixed, precision=1, zerofill},
+    ymajorgrids=true, major grid style={draw=black!12, line width=0.3pt},
+    axis line style={draw=black!65}, tick style={draw=black!65}, xtick style={draw=none},
+    tick label style={font=\footnotesize}, label style={font=\footnotesize},
+    xtick=data,
+    title style={font=\footnotesize, yshift=-0.5ex},
+    nodes near coords,
+    every node near coord/.append style={font=\tiny, rotate=90, anchor=west, inner sep=1pt,
+      /pgf/number format/.cd, fixed, precision=2, zerofill},
+  }
+}
+\begin{axis}[sumplot, name=a, width=0.32\textwidth,
+  ylabel={Speedup over scalar ($\times$)}, title={(a) Setup A: integer, hand-scheduled},
+  symbolic x coords={dot,FIR,FFT,geomean}, enlarge x limits=0.18]
+\addplot[draw=sbblue, fill=sbblue!70] coordinates {(dot,1.512) (FIR,1.384) (FFT,1.241) (geomean,1.375)};
+\draw[black!60, dashed] (rel axis cs:0,0.0833) -- (rel axis cs:1,0.0833);
+\end{axis}
+\begin{axis}[sumplot, at={(a.east)}, anchor=west, xshift=3mm, width=0.73\textwidth,
+  yticklabels={}, title={(b) Setup B: float32 CMSIS-DSP, hand-scheduled vs.\ compiler-generated bundles},
+  symbolic x coords={fir,biquad,lms,dct4$^\dagger$,rfft,geomean}, enlarge x limits=0.09,
+  legend cell align=left,
+  legend style={font=\footnotesize, draw=none, fill=none, at={(0.99,0.98)}, anchor=north east, legend columns=1},
+  legend image code/.code={\draw[#1] (0cm,-0.08cm) rectangle (0.22cm,0.1cm);}]
+\addplot[draw=sbblue, fill=sbblue!70] coordinates {(fir,1.917) (biquad,1.505) (lms,1.685) (dct4$^\dagger$,1.274) (rfft,1.091) (geomean,1.465)};
+\addlegendentry{hand-scheduled}
+\addplot[draw=sbred, fill=sbred!70] coordinates {(fir,1.846) (biquad,1.479) (lms,1.439) (dct4$^\dagger$,1.180) (rfft,1.167) (geomean,1.402)};
+\addlegendentry{STARBUG LLVM (automatic)}
+\draw[black!60, dashed] (rel axis cs:0,0.0833) -- (rel axis cs:1,0.0833);
+\end{axis}
+\end{tikzpicture}

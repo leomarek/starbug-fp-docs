@@ -1,0 +1,25 @@
+% Fig. 5 -- estimated core dynamic power by component (routed Vivado report, VCU108,
+% integer configuration, dot-product build). Values in mW; see Table IV for totals.
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.905\columnwidth, height=40mm,
+  xbar=1pt, bar width=5pt,
+  xmin=0, xmax=135,
+  xlabel={Estimated dynamic power (mW)}, xlabel style={font=\footnotesize},
+  symbolic y coords={register file,execution lanes,fetch unit,LSU},
+  ytick=data, y dir=reverse,
+  tick label style={font=\footnotesize},
+  xmajorgrids, major grid style={draw=black!12},
+  axis line style={draw=black!65}, tick style={draw=black!65}, ytick style={draw=none},
+  enlarge y limits=0.2,
+  nodes near coords, every node near coord/.append style={font=\tiny, inner sep=1pt},
+  legend cell align=left,
+  legend style={font=\footnotesize, draw=none, fill=none, at={(0.98,0.97)}, anchor=north east},
+  legend image code/.code={\draw[#1] (0cm,-0.08cm) rectangle (0.22cm,0.1cm);},
+]
+\addplot[draw=black!55, fill=black!25] coordinates {(2,register file) (7,execution lanes) (21,fetch unit) (118,LSU)};
+\addlegendentry{single-lane baseline}
+\addplot[draw=sbred, fill=sbred!70] coordinates {(7,register file) (19,execution lanes) (28,fetch unit) (113,LSU)};
+\addlegendentry{STARBUG}
+\end{axis}
+\end{tikzpicture}

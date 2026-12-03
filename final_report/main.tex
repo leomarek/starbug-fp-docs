@@ -1,0 +1,242 @@
+% STARBUG -- ELEC 594 final report (IEEE conference format).
+% Build: ./build.sh  (pdflatex + bibtex + pdflatex x2). All figures are TikZ/pgfplots in figures/.
+\documentclass[conference,10pt,letterpaper]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,decorations.pathreplacing}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\definecolor{sbblue}{RGB}{31,94,160}
+\definecolor{sbred}{RGB}{190,58,48}
+
+\newcommand{\sys}{STARBUG}
+\newcommand{\hint}{\texttt{c.li x0,\,$N$}}
+
+\begin{document}
+\bstctlcite{IEEEexample:BSTcontrol}
+
+\title{STARBUG: Binary-Compatible VLIW Issue for Embedded RISC-V Through Advisory Bundles\\
+{\large ELEC 594 Final Report}}
+
+\author{
+\IEEEauthorblockN{Leo Marek, Gregory Chekler\IEEEauthorrefmark{1}, Jing Jing Chen\IEEEauthorrefmark{1}, Elliot Chae\IEEEauthorrefmark{1}, Ethan Carr\IEEEauthorrefmark{1}, and Ray Simar}
+\IEEEauthorblockA{Department of Electrical and Computer Engineering, Rice University, Houston, TX, USA\\
+\{lnm7, gsc8, jc165, ejc12, ehc6, ray.simar\}@rice.edu\qquad \IEEEauthorrefmark{1}Equal contribution}
+}
+
+\maketitle
+
+\begin{abstract}
+Embedded DSP processors need instruction-level parallelism, but superscalar hardware is costly and VLIW encodings break binary compatibility. STARBUG is a four-lane VLIW extension to the open-source CORE-V Wally RISC-V core in which the compressed HINT \hint{}, architecturally a no-op, marks the next $N$ instructions as independent. A stock core runs the same binary in order; a STARBUG core issues the bundle in one cycle. We built integer and floating-point lanes in RTL, an FPGA implementation, an LLVM back end that forms bundles from C, and a bundle verifier. In cycle-accurate RTL simulation, hand-scheduled integer kernels run 1.24--1.51$\times$ faster than scalar code, and compiler-generated bundles reach 1.40$\times$ on five float32 CMSIS-DSP kernels, 95.6\% of the hand-scheduled speedup. On a VCU108 FPGA the core meets 50~MHz with 69\% more LUTs and 11\% more estimated power. The single memory port and the code's available parallelism, not the encoding, limit the speedup.
+\end{abstract}
+
+\begin{IEEEkeywords}
+RISC-V, VLIW, instruction-level parallelism, LLVM, floating point, DSP, CORE-V Wally, FPGA
+\end{IEEEkeywords}
+
+% =====================================================================
+\section{Introduction}
+
+Embedded DSP workloads such as audio, radio, and control loops have hard real-time deadlines and tight power and area budgets, yet their inner loops are full of independent operations. One FIR tap, for example, contains a load, two multiplies, and a pointer update that do not depend on each other, but a scalar in-order core spends four cycles on them. Superscalar and out-of-order cores find such parallelism in hardware, at a cost in area, power, and timing predictability that is hard to justify in a small core. VLIW machines move scheduling to the compiler and keep the hardware simple~\cite{fisher-vliw-1983,fisher-trace-1981}, and they have been successful in DSP~\cite{ti-c6000}. But every explicitly parallel encoding we know of, from IA-64 templates~\cite{schlansker-epic-2000,huck-ia64-2000} to TI C6x parallel bits, is \emph{binding}: the bundle is part of the instruction format, so a VLIW binary does not run on a scalar machine. That fits poorly in the RISC-V ecosystem, where scalar compatibility is central~\cite{riscv-unprivileged-2026}.
+
+\sys{} makes the annotation \emph{advisory}. RISC-V reserves HINT encodings that change no architectural state. We use the 16-bit compressed instruction \hint{}, which writes the zero register, to announce that the next $N\le4$ ordinary instructions are independent (Fig.~\ref{fig:arch}). A stock RV32C core executes the hint as a no-op and the payload in order. A \sys{} core issues the payload across four lanes in one cycle, or declines the bundle at any time and runs the same bytes in order. The hardware stays simple, but software takes on new obligations: every bundle must be correct both in parallel and in sequence, lane restrictions are not checked by hardware, and bundles must be placed so the hardware does not decline them.
+
+This report covers the full project. Its objectives were to (i)~implement four-lane integer issue in CORE-V Wally~\cite{corev-wally,harris-socdesign-2025} and verify it against scalar execution; (ii)~extend the floating-point (FP) datapath and register file to the extra lanes; (iii)~carry the design through FPGA implementation and measure its cost; (iv)~build a compiler that generates bundles from C, which reviewers of an earlier submission identified as the missing piece; and (v)~evaluate everything on DSP benchmarks. Section~\ref{sec:methods} describes the contract, hardware, toolchain, and benchmarks, Section~\ref{sec:results} reports compatibility, performance, cost, and compiler results, and Section~\ref{sec:discussion} explains why four lanes deliver about 1.4$\times$ and what to do next.
+
+\begin{figure}[t]
+  \centering
+  \input{figures/fig-architecture.tex}
+  \caption{An advisory bundle, taken from the hand-scheduled biquad kernel. A 16-bit HINT announces $N$ independent ordinary instructions in the same 64-byte I-cache line. A \sys{} core issues them across the asymmetric lanes in one cycle; a stock core, or a \sys{} core that declines the bundle, executes the same bytes in order.}
+  \label{fig:arch}
+\end{figure}
+
+% =====================================================================
+\section{Methods}
+\label{sec:methods}
+
+\subsection{The Advisory Bundle Contract}
+\label{sec:contract}
+A bundle is \hint{} followed by $N$ members, which may mix 16- and 32-bit encodings, so an underfilled bundle costs only its two-byte hint and never no-op padding. Hardware forms a bundle only if $1\le N\le4$ and the hint and all members fit in the current 64-byte I-cache line; otherwise the hint retires as a no-op. Because a declined bundle (and any stock core) executes the bytes in order, the emitted order must be a correct sequential program in its own right, and not only a legal parallel group. We call this the \emph{dual-execution invariant}. Table~\ref{tab:contract} summarizes the rules. A write-after-read (WAR) pair is harmless in parallel, because every lane reads before any lane writes back, but becomes illegal if the scheduler reorders the members. There is no interlock: an intra-bundle read-after-write (RAW) reads a stale value, a load in a worker lane is silently dropped, and a branch in a worker lane cannot redirect the PC. This is a deliberate trade, since a same-bundle dependence checker is a small version of the wakeup logic the design avoids, and it makes software checking part of the system.
+
+\begin{table}[t]
+  \caption{The advisory bundle contract}
+  \label{tab:contract}
+  \centering\footnotesize
+  \begin{tabular}{@{}p{0.38\columnwidth}p{0.56\columnwidth}@{}}
+    \toprule
+    Property & Rule \\
+    \midrule
+    Bundle length & 1--4 members; otherwise the hint is a no-op \\
+    RAW, WAW inside a bundle & Forbidden (no same-cycle bypass) \\
+    WAR inside a bundle & Allowed only in original program order \\
+    Memory operations & At most one per bundle, lane 0 only \\
+    Branch, CSR, \texttt{auipc} & Lane 0 only \\
+    Worker lanes 1--3 & Integer and FP compute \\
+    Placement & Hint and members in one I-cache line \\
+    Violations & Not detected; silent wrong result \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Microarchitecture}
+\label{sec:uarch}
+We modified CORE-V Wally, a configurable five-stage in-order RISC-V core, in SystemVerilog with \texttt{XLEN=32} (Fig.~\ref{fig:pipeline}). The bundle semantics were first prototyped in Google's MPACT ISA simulator. In the RTL, the fetch unit detects the hint before decompression, walks the payload using each member's low bits to tell 16- from 32-bit encodings, and places up to four members in per-lane registers; each lane then decompresses and decodes its member independently. Lane~0 keeps all of Wally's capabilities: the load/store unit (LSU), branch redirect, and CSR and privileged paths. Lanes 1--3 are copies of the execution unit with the LSU address and PC-redirect paths removed. All lanes share one architectural integer register file widened to eight read and four write ports, so architectural state is not replicated. Cross-lane forwarding from the memory and writeback stages and decode-stage comparisons against every lane's execute destination handle dependences \emph{between} bundles, and per-lane stalls are ORed into Wally's hazard unit. Nothing is added to the memory system, and there are no rename tables, issue queues, or reorder buffers.
+
+\begin{figure}[t]
+  \centering
+  \input{figures/fig-pipeline.tex}
+  \caption{The four-lane \sys{} pipeline. Only lane 0 reaches the LSU and the PC redirect; all lanes share widened register files. Dependences between bundles use cross-lane forwarding and decode-stage hazard checks; there is no bypass between lanes in the same cycle, so dependences within a bundle are software's responsibility.}
+  \label{fig:pipeline}
+\end{figure}
+
+\emph{Floating-point extension.} The integer configuration (RV32IMAC with Zicsr, Zicond, and bit manipulation) cannot run float32 DSP code in parallel, so the FP configuration extends the datapath to every lane. We added a widened FP register file with three read ports and one write port per lane, instantiated an FPU beside each lane's integer unit, routed each lane's FP-to-integer results (\texttt{fmv.x.w}, \texttt{fcvt.w.s}, \texttt{fclass}) into that lane's own writeback, ORed the accrued exception flags across lanes, and extended the FP hazard unit to check and forward across all four lanes. FP loads and stores remain lane-0-only under the single-LSU rule, and FP divide and square root stall the whole core while busy. Widening the FP pipeline exposed three latent defects in the \emph{baseline} scalar core's FP hazard logic. For example, \texttt{fadd}/\texttt{fsub} carry their addend in \texttt{rs2}, but the hazard logic watched \texttt{rs3}, a register the instruction never reads. We fixed all three.
+
+\subsection{Compiler Toolchain}
+\label{sec:compiler}
+Bundles can be written by hand in assembly, but the extension is only useful if ordinary C can target it. We forked LLVM~\cite{lattner-llvm-2004} and exposed \sys{} as a RISC-V subtarget, \texttt{-mcpu=starbug-vliw}; ELF, linker, and runtime flows are unchanged. Figure~\ref{fig:compiler} shows the new passes.
+
+\emph{Packetizer.} Bundles are formed after register allocation, because legality depends on physical registers. RAW and WAW end a packet; WAR is accepted only while the packet is still exactly the original instruction sequence, which satisfies the dual-execution invariant by construction. Lane legality comes from each instruction's opcode and \texttt{mayLoad}/\texttt{mayStore} properties, FP instructions are recognized by register class, and anything unrecognized stays in lane~0. Debug-info pseudo-instructions, which emit no bytes, are skipped rather than treated as packet barriers.
+
+\emph{Layout pass.} Whether a bundle survives depends on where it lands in the I-cache. A pass at the very end of code generation, after compression and branch relaxation, tracks the emitted size of every instruction and splits any bundle that would straddle a 64-byte line into two bundles at the boundary. Splitting moves no instruction, preserves program order, and adds no padding. It is legal only because the annotation is advisory; a C6x assembler must pad with no-ops instead.
+
+\emph{Unroll policy and verifier.} Spills are memory operations that serialize on the single LSU, so unrolling is capped at a factor of 8 (maximum 16), the best point in a sweep. A standalone verifier re-derives every bundle from the final linked ELF and checks the contract: length, lane legality, the one-memory-operation rule, and no RAW or WAW among members.
+
+\begin{figure}[t]
+  \centering
+  \resizebox{\columnwidth}{!}{\input{figures/fig-compiler.tex}}
+  \caption{(a) \sys{} passes (red) in the LLVM RISC-V code generator and the checking flow (blue). (b) The layout pass splits a bundle that would cross an I-cache line into two legal bundles without moving any instruction.}
+  \label{fig:compiler}
+\end{figure}
+
+\subsection{Benchmarks and Measurement}
+\label{sec:bench}
+We use two benchmark setups and never average them together. \emph{Setup A} runs three integer kernels (dot product, FIR, and fixed-point FFT; \texttt{int32} data, 128 elements) with hand-placed bundles on the integer configuration, and is carried through FPGA implementation; the baseline is the same core with bundling off. \emph{Setup B} runs float32 CMSIS-DSP kernels~\cite{cmsis-dsp} on the FP configuration, built three ways from identical sources: GCC \texttt{-O3} scalar, hand-scheduled assembly, and compiler-generated bundles. The headline set is \texttt{arm\_fir\_f32} (256 taps), \texttt{arm\_biquad\_cascade\_df2T\_f32} (3 sections), and \texttt{arm\_lms\_f32} (256 taps) at 128 samples, plus \texttt{arm\_dct4\_f32} and \texttt{arm\_rfft\_f32} at 512 points.
+
+All cycle counts come from cycle-accurate simulation of the full RTL in QuestaSim, including caches, LSU occupancy, and stalls. Because the hint is a no-op on any standard ISA simulator, we join Spike~\cite{spike} PC histograms with the static bundle map to measure bundle coverage and instructions per issue group. Each Setup~B kernel checks its output signal-to-noise ratio (SNR) against a golden reference. FPGA results use Vivado targeting the Xilinx VCU108 board (\texttt{xcvu095}) at 50~MHz; area is post-implementation utilization and power is Vivado's routed estimate, not a board measurement.
+
+% =====================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Compatibility and Correctness}
+\sys{} binaries run unchanged on an unmodified scalar Wally core and produce the same results as on the \sys{} core, confirming the central compatibility claim: no recompilation or mode switch is needed to move a binary between the two machines. Four of the five Setup~B kernels pass their SNR checks in every build. \texttt{dct4\_512} reaches 114~dB against a 118~dB threshold and fails in \emph{every} configuration, including a plain clang build with no bundling (110~dB), because its threshold was calibrated against GCC's floating-point contraction; its cycle counts remain valid.
+
+\subsection{Performance}
+Fig.~\ref{fig:speedup}(a) shows the hardware with expert-placed bundles. Dot product runs 1.51$\times$ faster than scalar (3,560 to 2,354 cycles per call), FIR 1.38$\times$, and FFT 1.24$\times$, a 1.375$\times$ geometric mean. FFT gains least because more of its work is bit reversal and index bookkeeping, which exposes less independence.
+
+\begin{figure*}[t]
+  \centering
+  \input{figures/fig-speedup.tex}
+  \caption{Speedup over scalar in cycle-accurate RTL simulation (dashed line: scalar). (a) Setup A: hand-scheduled integer kernels on the integer configuration. (b) Setup B: float32 CMSIS-DSP kernels on the FP configuration, with hand-scheduled and compiler-generated bundles from identical sources (layout pass on). The setups use different configurations and are not averaged together. $^\dagger$\texttt{dct4} misses its SNR threshold in every build, including one with no bundling.}
+  \label{fig:speedup}
+\end{figure*}
+
+Fig.~\ref{fig:speedup}(b) and Table~\ref{tab:compiler} compare compiled and hand-scheduled FP code. The compiler reaches a 1.40$\times$ geometric mean against 1.47$\times$ by hand, recovering 95.6\% of the hand-scheduled speedup with no manual annotation. On \texttt{rfft512} the compiled build is 6.9\% \emph{faster} than the hand-scheduled one: the hand-written hints cover only the code path a 2048-point transform takes, so at 512 points the hand-scheduled butterfly runs entirely unbundled (0\% coverage), while the compiler bundles 81.4\% of executed instructions. The largest gap is \texttt{lms}, where the compiler reaches 85\% of the hand speedup. Note that the scalar baseline uses GCC while both bundled builds use clang, so speedups over scalar include some compiler difference; the compiled-to-hand ratio does not.
+
+\begin{table}[t]
+  \caption{Setup B kernel cycles (thousands) and speedup over scalar}
+  \label{tab:compiler}
+  \centering\footnotesize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    & \multicolumn{3}{c}{Cycles ($\times 10^3$)} & \multicolumn{2}{c}{Speedup} & Comp. \\
+    \cmidrule(lr){2-4}\cmidrule(lr){5-6}
+    Kernel & Scalar & Hand & Comp. & Hand & Comp. & / hand \\
+    \midrule
+    fir (128)      & 233.7 & 121.9 & 126.5 & 1.92 & 1.85 & 0.96 \\
+    biquad (128)   & 4.64  & 3.08  & 3.13  & 1.51 & 1.48 & 0.98 \\
+    lms (128)      & 497.7 & 295.4 & 345.8 & 1.69 & 1.44 & 0.85 \\
+    dct4 (512)     & 64.8  & 50.9  & 55.0  & 1.27 & 1.18 & 0.93 \\
+    rfft (512)     & 27.7  & 25.4  & 23.8  & 1.09 & \textbf{1.17} & \textbf{1.07} \\
+    \midrule
+    Geomean        &       &       &       & 1.47 & 1.40 & 0.96 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Compiler Development and Bundle Legality}
+Three defects separated the first working back end from these results (Table~\ref{tab:ablation}). Debug-info pseudo-instructions ended every packet, so building with \texttt{-g}, as every benchmark makefile does, removed about three quarters of all bundling; hand-written assembly was unaffected, so this hurt only the compiler. An outdated hardware-contract document pinned FP instructions to lane~0, although the FP extension of Section~\ref{sec:uarch} supports them in every lane. And rejecting WAR outright discarded safe bundles. The layout pass adds a further 1.98\% geometric-mean speedup (up to 4.4\% on biquad) without moving any instruction.
+
+\begin{table}[t]
+  \caption{Effect of each back-end fix (statically bundled instructions) and of the layout pass}
+  \label{tab:ablation}
+  \centering\footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}llrr@{}}
+    \toprule
+    Fix & Kernel & Before & After \\
+    \midrule
+    Debug instructions skipped (\texttt{-g}) & biquad & 40 & 144 \\
+    FP allowed in worker lanes & biquad & 69 & 155 \\
+    Order-preserving WAR accepted & cfft radix-8 & 195 & 237 \\
+    Line-aware layout (speedup) & 5-kernel geomean & --- & +1.98\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The verifier found illegal bundles in 4 of 10 hand-scheduled binaries and in none of the 10 compiled ones. The defects included a branch in a worker lane on a live path in the DCT-IV kernel, which on \sys{} falls through into an out-of-bounds loop body, and a RAW pair inside one bundle in a bit-reversal kernel. Both had passed their functional self-checks. A compiler is therefore not only close to an expert in speed; it is the more reliable producer of bundles.
+
+\subsection{Hardware Cost}
+The integer configuration meets 50~MHz post-route on the VCU108 (worst negative slack +0.023~ns). Table~\ref{tab:ppa} gives area and estimated power. Core registers grow only 12.7\% because the lanes share architectural state; LUT growth concentrates in the widened register file (roughly 7$\times$) and the added execution units, and block RAM is unchanged. At the core level LUTs grow 69\% and estimated dynamic power 11\%. The top-level power change (+1.1\%) understates the cost because 1.54~W of the 1.81~W total is DDR4 interface IP. Within the core (Fig.~\ref{fig:power}), the extra power goes to the added lanes (+12~mW), fetch-side bundle extraction (+7~mW), and the register file (+5~mW), partly offset by a small drop in the LSU; the hint decoder itself is not a significant cost. Code size grows 3--27\% in Setup A; the larger figure is the hand-restructured FFT, since each hint costs only two bytes.
+
+\begin{table}[t]
+  \caption{FPGA utilization and estimated dynamic power (VCU108, integer configuration, dot-product build). The baseline is single-lane but already instantiates the widened register-file module.}
+  \label{tab:ppa}
+  \centering\footnotesize
+  \begin{tabular}{@{}lrrr@{}}
+    \toprule
+    Metric & Baseline & \sys{} & Change \\
+    \midrule
+    Core LUTs & 22,271 & 37,695 & +69.3\% \\
+    Core registers & 12,419 & 14,001 & +12.7\% \\
+    Register-file LUTs & 671 & 4,750 & +608\% \\
+    Top-level CLBs & 10,688 & 12,943 & +21.1\% \\
+    Block RAM & 32.5 & 32.5 & 0\% \\
+    Core dynamic power & 0.158~W & 0.176~W & +11.4\% \\
+    Top-level dynamic power & 1.806~W & 1.825~W & +1.1\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \input{figures/fig-power.tex}
+  \caption{Where the extra core power goes: estimated dynamic power by component (routed Vivado report, VCU108, integer configuration, dot-product build).}
+  \label{fig:power}
+\end{figure}
+
+% =====================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\emph{Where did 4$\times$ go?} Our measurements attribute the gap between four lanes and the observed 1.2--1.5$\times$ to the code and the memory port rather than to the encoding. First, the parallelism is not there: even the optimistic, contention-free count peaks at 2.6 instructions per issue group, by hand or by compiler, because accumulator recurrences and address chains limit independence. Second, coverage is partial: 19--93\% of executed instructions in compiled code sit inside a bundle, and the rest issue one per cycle. Third, the single LSU caps memory throughput. FIR needs two loads per tap through one port, which is why removing most line-straddling FIR bundles gained only 0.34\% when a static count had predicted 20\%. A bundle-decline rate is not a performance model, which is why we report cycles from RTL.
+
+\emph{Design implications.} More lanes would mostly idle while adding register-file ports, already the dominant area cost. The extension most likely to pay is a second memory-capable lane, for example two loads but one store per bundle, which lifts the FIR and LMS bottleneck without requiring a store to be rolled back. The same ILP ceiling bears on the FP lane-count question we posed at the start of the project: we enabled FP on all four lanes, but with at most 2.6 instructions per group available, a sweep may show that two FP-capable lanes capture most of the benefit at lower cost. A hardware legality check for intra-bundle register conflicts is a small comparator tree and would turn silent failures into traps for binaries the verifier never sees.
+
+\emph{Compiler gap.} Two limits account for most of the remaining compiler gap. Bundles do not span basic blocks, which costs biquad 2.14 instructions per group against 2.61 by hand; superblock~\cite{hwu-superblock-1993} or global~\cite{bernstein-rodeh-1991} scheduling would address it. And there is no modulo scheduling~\cite{lam-softpipe-1988,rau-modulo-1994}, so the compiler cannot pair each FIR or LMS load with the previous iteration's multiply-add as a human does. Placement is also a whole-toolchain property: linker relaxation deletes bytes after the layout pass runs, so recovering its full benefit needs post-link layout or a bundle-aware linker.
+
+\emph{Limitations.} Correctness rests on SNR self-checks, the verifier, and the scalar-core comparison, not instruction-by-instruction lockstep against a reference model; two kernels pass by only 1~dB. Because the hint is a no-op, lockstep against Spike is directly available and is our first next step. The FPGA baseline should be re-synthesized against an unmodified Wally configuration, power is estimated rather than measured and covers only the integer configuration, and the benchmark suite is narrow: eight DSP kernels, with integer and control-heavy code still to be measured with the corrected compiler. We claim nothing for general-purpose code.
+
+\emph{Conclusion.} \sys{} shows that VLIW-style issue can be added to an embedded RISC-V core without giving up binary compatibility. An ignorable hint keeps the hardware simple and the binaries portable, and the cost moves to software, which a compiler and verifier can carry: compiled bundles reach 95.6\% of expert performance with none of the expert's illegal bundles.
+
+\section*{Acknowledgements}
+We thank David Harris, James Stine, and the OpenHW Group for the open-source CORE-V Wally core; the developers of Google MPACT, Spike, and LLVM; AMD for the Vivado tools; and Rice University ECE for support. Generative AI tools were used to help write and debug parts of the compiler, verification tooling, and evaluation scripts, and to draft and edit portions of this report and its figures. The authors reviewed, tested, and revised all such output and take full responsibility for the content.
+
+\section*{CRediT Author Statement}
+Roles follow the CRediT taxonomy~\cite{credit}. \textbf{Leo Marek:} Conceptualization, Methodology, Software (RTL, LLVM back end, verifier), Validation, Formal Analysis, Investigation, Visualization, Writing -- Original Draft, Writing -- Review \& Editing. \textbf{Gregory Chekler, Jing Jing Chen, Elliot Chae, Ethan Carr:} Methodology, Validation, Investigation, Writing -- Review \& Editing. \textbf{Ray Simar:} Conceptualization, Supervision, Resources.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
